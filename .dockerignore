@@ -1,0 +1,12 @@
+.git
+.github
+.env
+**/__pycache__
+.pytest_cache
+.ruff_cache
+*.egg-info
+index.html
+example_output.html
+deploy
+docs
+tests

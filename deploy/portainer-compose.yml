@@ -1,0 +1,80 @@
+# Server stack: generates the homepage nightly and serves it. Deployed by Portainer as a
+# Git-repository stack on the `deploy` branch with GitOps updates (docs/deploy-portainer.md).
+#
+# GitOps: on every push to main, GitHub Actions builds the image, pushes it to GHCR, and then
+# rewrites the image tag below in a "[skip ci]" commit on the `deploy` branch. Portainer polls
+# `deploy`, sees that commit and redeploys.
+#
+# All settings come from the stack's environment variables in Portainer, passed in explicitly
+# below (Portainer doesn't write a stack.env that compose can read for Git stacks).
+
+# Container logs rotate at 10 MB, three files each, so they can't fill the pool.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # Generates index.html into the shared `site` volume on start, then every night at
+  # GENERATE_AT (local time in TZ). Starts as root only to hand /output to the app user (so a
+  # host dataset in SITE_DIR works too), then runs as it.
+  generator:
+    # Rewritten by .github/workflows/release.yml on every push to main; keep it on one line.
+    image: ${HOMEPAGE_IMAGE:-ghcr.io/drewsum/photo_server_homepage_generator:latest}
+    user: "0"
+    command: ["sh", "-c", "chown homepage /output && exec setpriv --reuid=homepage --regid=homepage --clear-groups python photo_server_homepage_generator.py --schedule"]
+    environment:
+      IMMICH_SERVER: ${IMMICH_SERVER:?set IMMICH_SERVER}
+      IMMICH_API_KEY: ${IMMICH_API_KEY:?set IMMICH_API_KEY}
+      SHARE_BASE_URL: ${SHARE_BASE_URL:-}
+      GENERATE_AT: ${GENERATE_AT:-03:00}
+      RUN_ON_START: ${RUN_ON_START:-true}
+      RETRY_MINUTES: ${RETRY_MINUTES:-30}
+      OUTPUT_PATH: /output/index.html
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${SITE_DIR:-site}:/output
+    healthcheck:
+      # The scheduler touches the heartbeat at least once a minute while it waits.
+      test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/homepage-heartbeat') > 300)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      # A generation run (filmtypes.com scrape plus every thumbnail) blocks the heartbeat.
+      start_period: 10m
+    restart: unless-stopped
+    logging: *logging
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: ${HOMEPAGE_MEMORY_LIMIT:-512m}
+
+  # Serves the generated page, read-only, on WEB_PUBLISH_PORT. Runs as nginx's non-root user.
+  web:
+    image: nginxinc/nginx-unprivileged:1.28-alpine
+    ports:
+      - "${WEB_PUBLISH_PORT:-8030}:8080"
+    volumes:
+      - ${SITE_DIR:-site}:/usr/share/nginx/html:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # 404 until the generator's first run has written index.html.
+      start_period: 10m
+    restart: unless-stopped
+    logging: *logging
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 64m
+
+volumes:
+  site:

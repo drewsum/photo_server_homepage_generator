@@ -1,74 +1,68 @@
 # photo_server_homepage_generator
 
-Generate HTML for serving on nginx from Immich shared links.
+Generate and serve a homepage for public Immich shared albums.
 
 ## Overview
 
-This package collects public shared album data from an Immich server, builds album metadata, and renders an HTML homepage using a Jinja2 template.
+This package collects public shared album data from an Immich server, builds album metadata
+(with film stock and camera links from filmtypes.com), and renders a self-contained HTML
+homepage using a Jinja2 template.
 
-It is designed to run in a containerized environment and write the generated site to a configured output path.
+On the server it runs as a Portainer stack with two containers: a generator that rebuilds the
+page every night, and an nginx that serves it. GitHub Actions builds the image and Portainer
+redeploys it automatically (GitOps). See **[docs/deploy-portainer.md](docs/deploy-portainer.md)**
+for setup.
 
 ## Requirements
 
 - Python 3.9 or higher
-- `requests`
-- `python-dotenv`
-- `Jinja2`
-- A valid `.env` file with Immich server settings
+- The packages in `requirements.txt`
+- An Immich server URL and API key
 
-## Deployment
+## Run modes
 
-When deployed, this package is typically run inside a Docker container.
+```bash
+# Generate once and exit
+python photo_server_homepage_generator.py
 
-The container must include:
+# Stay running: generate on start, then every night at GENERATE_AT (local time in TZ)
+python photo_server_homepage_generator.py --schedule
+```
 
-- the application code
-- the `templates/template.html` file
-- a writable output location for `index.html`
-- an `.env` file containing the Immich server configuration
-
-## Within Truenas Scale:
-
-The container can be built from within the Truenas Scale shell via docker file. Run `sudo docker build -t photo-home-page-gen .`
-
-Then, set up a cron within truenas scale, running this bash command to run the container: `sudo docker run --volume /mnt/drewpool/drewset/photo-server-landing-page:/output photo-home-page-gen`
-
-This will run the container and mount the container's output folder within the container to /mnt/drewpool/drewset/photo-server-landing-page, which is where an nginx server is looking for html to serve
+The container image runs `--schedule` by default.
 
 ## Environment variables
 
-The application reads the following variables from `.env`:
+Read from the environment, or from a `.env` file for local runs (see `.env.example`):
 
-- `IMMICH_SERVER` — the base URL of your Immich server (for example, `https://immich.example`)
-- `IMMICH_API_KEY` — the API key used to authenticate requests to Immich
+| Variable | Purpose |
+|---|---|
+| `IMMICH_SERVER` | Base URL of your Immich server, e.g. `https://immich.example`. Required. |
+| `IMMICH_API_KEY` | API key used to authenticate to Immich. Required. |
+| `SHARE_BASE_URL` | Base of the album links (default `https://photos.drewsum.us/share`). |
+| `OUTPUT_PATH` | Where `index.html` is written (default `/output/index.html`). |
+| `GENERATE_AT` | `--schedule` only: time of day to regenerate, `HH:MM` (default `03:00`). |
+| `RUN_ON_START` | `--schedule` only: also generate on start (default `true`). |
+| `RETRY_MINUTES` | `--schedule` only: wait before retrying a failed run (default `30`). |
+| `TZ` | Time zone for the schedule (default `UTC`). |
 
-Example `.env` file:
+The page is written atomically (temp file, then rename), so the web server never serves a
+partial page and a failed run leaves the previous page in place.
 
-```env
-IMMICH_SERVER=https://immich.example
-IMMICH_API_KEY=your-api-key-here
-```
-
-## Usage
-
-### Local development
-
-Install the package and dependencies:
+## Local development
 
 ```bash
 python -m pip install -r requirements.txt -r requirements-dev.txt
 python -m pip install -e .
+cp .env.example .env   # then fill in IMMICH_SERVER and IMMICH_API_KEY
+python photo_server_homepage_generator.py
 ```
 
-Run the package manually:
+Run the checks CI runs:
 
 ```bash
-python -m photo_server_homepage_generator
-```
-
-### Running tests
-
-```bash
+ruff check .
+ruff format --check .
 python -m pytest
 ```
 
@@ -79,8 +73,3 @@ The template receives `input_data` with:
 
 - `album_data` — a list of album dictionaries
 - `date` — the homepage generation timestamp
-
-## Output
-
-The generated homepage is written to `/output/index.html` by default.
-You can configure the output path in the package or container runtime if needed.
