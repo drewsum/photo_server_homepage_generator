@@ -35,6 +35,10 @@ services:
       TZ: ${TZ:-UTC}
     volumes:
       - site:/output
+    # Containers can't resolve the NAS's LAN hostname; this name always points at the host,
+    # so an app published on the NAS is IMMICH_SERVER=http://host.docker.internal:<port>.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       # The scheduler touches the heartbeat at least once a minute while it waits.
       test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/homepage-heartbeat') > 300)"]
