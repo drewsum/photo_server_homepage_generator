@@ -23,7 +23,8 @@ workflow moves it. (The bump commit also lands on `main`, so pull before branchi
 | `generator` | Generates `index.html` when it starts, then every night at `GENERATE_AT` (local time in `TZ`). A failed run (Immich down, say) is retried every `RETRY_MINUTES` until the next nightly run, and the previous page stays up meanwhile. |
 | `web` | `nginx-unprivileged`, serving the generated page read-only on `${WEB_PUBLISH_PORT}` (8030). |
 
-The two share the `site` volume (a Docker named volume, or a host path if you set `SITE_DIR`).
+The two share the `site` named volume. nginx mounts it with `nocopy`, so until the generator's
+first successful run the page is a 403, not nginx's default welcome page.
 
 ## One-time setup
 
@@ -89,7 +90,6 @@ that the first run ended with the *Completion Summary* and a *Next run* line. Th
 | `RETRY_MINUTES` | Wait before retrying a failed run (default `30`). |
 | `SHARE_BASE_URL` | Base of the album links on the page (default `https://photos.drewsum.us/share`). |
 | `WEB_PUBLISH_PORT` | Host port for the page (default `8030`; traffic_cop uses 8020). `127.0.0.1:8030` publishes it on loopback only, for a reverse proxy on the host. |
-| `SITE_DIR` | Optional host path for the generated site, e.g. `/mnt/drewpool/drewset/photo-server-landing-page`, if something outside the stack also needs the file. Blank: a named volume. The generator takes ownership of that directory (uid 10001) on start; use a dataset with the Generic preset. |
 | `HOMEPAGE_IMAGE` | Override the image, e.g. to pin an older `sha-` tag. Normally unset. |
 | `HOMEPAGE_MEMORY_LIMIT` | Memory for the generator (default `512m`). |
 
@@ -101,10 +101,6 @@ that the first run ended with the *Completion Summary* and a *Next run* line. Th
 3. Delete the TrueNAS cron job (**System → Advanced Settings → Cron Jobs**) that ran
    `docker run ... photo-home-page-gen`, then remove the old image and the old nginx app:
    `sudo docker image rm photo-home-page-gen`.
-
-If you'd rather keep the old nginx for now, set `SITE_DIR` to
-`/mnt/drewpool/drewset/photo-server-landing-page`: the stack then writes the page where that
-nginx already looks, and you can switch over later.
 
 ## Regenerating now
 
