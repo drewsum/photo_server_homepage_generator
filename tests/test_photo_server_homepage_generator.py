@@ -1,5 +1,7 @@
+import os
 from datetime import datetime
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -8,8 +10,11 @@ from photo_server_homepage_generator import (
     find_matching_camera,
     find_matching_film_type,
     get_all_shared_links,
+    next_scheduled_run,
     parse_capture_date,
+    parse_time_of_day,
     render_homepage,
+    write_homepage,
 )
 
 
@@ -242,3 +247,64 @@ def test_find_matching_camera_returns_none_for_no_match():
 def test_find_matching_camera_handles_empty_dict():
     result = find_matching_camera("Nikon F3", {})
     assert result is None
+
+
+def test_write_homepage_replaces_file_and_leaves_no_temp_files(tmp_path):
+    output = tmp_path / "index.html"
+    output.write_text("old")
+
+    write_homepage("<html>new</html>", str(output))
+
+    assert output.read_text(encoding="utf-8") == "<html>new</html>"
+    assert [p.name for p in tmp_path.iterdir()] == ["index.html"]
+    if os.name == "posix":
+        assert output.stat().st_mode & 0o777 == 0o644
+
+
+def test_write_homepage_keeps_old_page_on_failure(tmp_path):
+    output = tmp_path / "index.html"
+    output.write_text("old")
+
+    with patch(
+        "photo_server_homepage_generator.os.replace", side_effect=OSError("boom")
+    ):
+        with pytest.raises(OSError):
+            write_homepage("new", str(output))
+
+    assert output.read_text() == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["index.html"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("03:00", (3, 0)), ("23:45", (23, 45)), (" 7:05 ", (7, 5))],
+)
+def test_parse_time_of_day(value, expected):
+    assert parse_time_of_day(value) == expected
+
+
+@pytest.mark.parametrize("value", ["24:00", "3pm", ""])
+def test_parse_time_of_day_rejects_invalid(value):
+    with pytest.raises(ValueError):
+        parse_time_of_day(value)
+
+
+def test_next_scheduled_run_later_today():
+    tz = ZoneInfo("America/New_York")
+    now = datetime(2026, 3, 1, 1, 30, tzinfo=tz)
+    assert next_scheduled_run(now, 3, 0) == datetime(2026, 3, 1, 3, 0, tzinfo=tz)
+
+
+def test_next_scheduled_run_tomorrow_when_time_has_passed():
+    tz = ZoneInfo("America/New_York")
+    now = datetime(2026, 3, 1, 3, 0, tzinfo=tz)
+    assert next_scheduled_run(now, 3, 0) == datetime(2026, 3, 2, 3, 0, tzinfo=tz)
+
+
+def test_next_scheduled_run_keeps_local_time_across_dst():
+    tz = ZoneInfo("America/New_York")
+    # DST starts 2026-03-08 at 02:00; the run should still be at 03:00 local.
+    now = datetime(2026, 3, 7, 12, 0, tzinfo=tz)
+    run = next_scheduled_run(now, 3, 0)
+    assert (run.hour, run.minute) == (3, 0)
+    assert run.utcoffset() != now.utcoffset()

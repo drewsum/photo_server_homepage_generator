@@ -19,11 +19,25 @@ Dependencies:
 - jinja2: HTML template rendering
 - rich: Beautiful terminal output and progress bars
 - python-dotenv: Environment variable loading
+
+Run modes:
+- ``python photo_server_homepage_generator.py`` generates the page once and exits.
+- ``python photo_server_homepage_generator.py --schedule`` stays running, generates the
+  page on start and then every night at GENERATE_AT (local time in TZ). This is what the
+  Portainer stack runs (deploy/portainer-compose.yml).
 """
 
+import argparse
 import base64
+import contextlib
 import os
-from datetime import datetime
+import signal
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -42,6 +56,12 @@ console = Console()
 # Default paths and URLs - can be overridden by environment variables
 DEFAULT_OUTPUT_PATH = "/output/index.html"
 DEFAULT_SHARE_BASE_URL = "https://photos.drewsum.us/share"
+DEFAULT_GENERATE_AT = "03:00"
+DEFAULT_RETRY_MINUTES = 30
+TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+
+# Touched by the scheduler loop; the container health check requires it to stay fresh.
+HEARTBEAT_PATH = "/tmp/homepage-heartbeat"
 
 # Caching dictionaries to avoid repeated API calls and web scraping
 _thumbnail_cache = {}  # Cache for album cover thumbnails
@@ -553,7 +573,7 @@ def build_album_data(
     return sorted(immich_data, key=lambda x: x["date"], reverse=True)
 
 
-def render_homepage(album_data, generated_at=None, template_dir="./templates/"):
+def render_homepage(album_data, generated_at=None, template_dir=TEMPLATE_DIR):
     """
     Render the album data into HTML using Jinja2 template.
 
@@ -596,19 +616,42 @@ def write_homepage(output_text, output_path=DEFAULT_OUTPUT_PATH):
     """
     Write the rendered HTML content to a file.
 
-    Saves the generated HTML homepage to the specified output file path.
+    The page is written to a temporary file in the same directory and then renamed
+    over the old one, so the web server never serves a half-written page and a failed
+    run leaves the previous page in place.
 
     Args:
         output_text (str): Complete HTML content from render_homepage()
         output_path (str): File path where the HTML should be written
     """
-    with open(output_path, mode="w") as output_file:
-        output_file.write(output_text)
+    directory = os.path.dirname(os.path.abspath(output_path))
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".index-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, mode="w", encoding="utf-8") as output_file:
+            output_file.write(output_text)
+        # mkstemp creates the file 0600; the web server runs as another user.
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_path)
+        raise
 
 
-def main():
+def reset_caches():
     """
-    Main entry point for the Photo Server Homepage Generator.
+    Clear the per-run caches, so a long-running scheduler picks up new filmtypes.com
+    entries and changed album covers on every run.
+    """
+    global _film_types_cache, _cameras_cache
+    _thumbnail_cache.clear()
+    _film_types_cache = None
+    _cameras_cache = None
+
+
+def generate(output_path=DEFAULT_OUTPUT_PATH, share_base_url=DEFAULT_SHARE_BASE_URL):
+    """
+    Generate the homepage once.
 
     Orchestrates the complete workflow:
     1. Load configuration from environment variables
@@ -617,15 +660,18 @@ def main():
     4. Render HTML homepage using Jinja2 template
     5. Write output file and display completion summary
 
-    Uses Rich library for enhanced terminal output with progress bars,
-    colored text, and formatted panels.
+    Raises on failure (for example, Immich unreachable), leaving any previous page.
     """
+    reset_caches()
+
     # Display application header
     console.print(Rule("[bold]Photo Server Homepage Generator[/bold]", style="cyan"))
 
     # Load configuration from environment variables
     console.print("\n[bold]Configuration[/bold]")
     immich_server_url, immich_api_key = load_config()
+    if not immich_server_url or not immich_api_key:
+        raise RuntimeError("IMMICH_SERVER and IMMICH_API_KEY must both be set")
     console.print(Rule(style="dim"))
 
     # Fetch all shared links from Immich server
@@ -647,6 +693,7 @@ def main():
     console.print("\n[bold]Processing Albums[/bold]")
     sorted_immich_data = build_album_data(
         shared_links_list,
+        share_base_url=share_base_url,
         immich_server_url=immich_server_url,
         immich_api_key=immich_api_key,
     )
@@ -669,7 +716,7 @@ def main():
         console=console,
     ) as progress:
         progress.add_task("Writing index.html...", total=None)
-        write_homepage(output_text)
+        write_homepage(output_text, output_path)
     console.print("[green]✓[/green] Homepage written to disk")
     console.print(Rule(style="dim"))
 
@@ -677,7 +724,7 @@ def main():
     summary_table = Table(show_header=False, box=None, padding=(0, 2))
     summary_table.add_row("[bold]Shared Links:[/bold]", str(len(shared_links_list)))
     summary_table.add_row("[bold]Public Albums:[/bold]", str(len(sorted_immich_data)))
-    summary_table.add_row("[bold]Output:[/bold]", DEFAULT_OUTPUT_PATH)
+    summary_table.add_row("[bold]Output:[/bold]", output_path)
     summary_table.add_row(
         "[bold]Generated:[/bold]", datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     )
@@ -690,6 +737,110 @@ def main():
         )
     )
     console.print("")
+
+
+def parse_time_of_day(value):
+    """
+    Parse an "HH:MM" string (24-hour) into (hour, minute).
+
+    Raises:
+        ValueError: If the value isn't a valid time of day
+    """
+    parsed = datetime.strptime(value.strip(), "%H:%M")
+    return parsed.hour, parsed.minute
+
+
+def next_scheduled_run(now, hour, minute):
+    """
+    Return the next datetime at hour:minute strictly after ``now``.
+
+    Arithmetic is on wall-clock time, so with a zone-aware ``now`` the run stays at the
+    same local time across daylight saving changes.
+    """
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate <= now:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def _env_flag(name, default):
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _touch_heartbeat():
+    with contextlib.suppress(OSError):
+        Path(HEARTBEAT_PATH).touch()
+
+
+def run_scheduler(output_path, share_base_url):
+    """
+    Stay running: generate on start (unless RUN_ON_START=false), then every day at
+    GENERATE_AT local time. A failed run is retried after RETRY_MINUTES, but never later
+    than the next nightly run.
+    """
+    tz = ZoneInfo(os.getenv("TZ") or "UTC")
+    hour, minute = parse_time_of_day(os.getenv("GENERATE_AT") or DEFAULT_GENERATE_AT)
+    retry = timedelta(minutes=int(os.getenv("RETRY_MINUTES") or DEFAULT_RETRY_MINUTES))
+
+    now = datetime.now(tz)
+    if _env_flag("RUN_ON_START", True):
+        next_run = now
+    else:
+        next_run = next_scheduled_run(now, hour, minute)
+    console.print(
+        f"[cyan]Scheduler started:[/cyan] nightly at {hour:02d}:{minute:02d} "
+        f"({tz.key}); first run {next_run:%Y-%m-%d %H:%M %Z}"
+    )
+
+    while True:
+        _touch_heartbeat()
+        now = datetime.now(tz)
+        if now >= next_run:
+            scheduled = next_scheduled_run(now, hour, minute)
+            try:
+                generate(output_path, share_base_url)
+                next_run = scheduled
+            except Exception as error:
+                console.print(f"[red]✗[/red] Generation failed: {error!r}")
+                next_run = min(datetime.now(tz) + retry, scheduled)
+            console.print(f"[cyan]Next run:[/cyan] {next_run:%Y-%m-%d %H:%M %Z}")
+            continue
+        # Short sleeps keep the heartbeat fresh and follow clock/DST changes.
+        remaining = (next_run - now).total_seconds()
+        time.sleep(max(1.0, min(60.0, remaining)))
+
+
+def main(argv=None):
+    """
+    Main entry point for the Photo Server Homepage Generator.
+
+    Without arguments, generates the homepage once. With --schedule, stays running and
+    regenerates it nightly.
+    """
+    parser = argparse.ArgumentParser(
+        description="Generate a photo server homepage from Immich shared links."
+    )
+    parser.add_argument(
+        "--schedule",
+        action="store_true",
+        help="stay running and regenerate nightly at GENERATE_AT (local time in TZ)",
+    )
+    args = parser.parse_args(argv)
+
+    # Load .env (local development) before reading any setting.
+    load_dotenv()
+    output_path = os.getenv("OUTPUT_PATH") or DEFAULT_OUTPUT_PATH
+    share_base_url = os.getenv("SHARE_BASE_URL") or DEFAULT_SHARE_BASE_URL
+
+    if args.schedule:
+        # As PID 1 in a container, Python ignores SIGTERM unless it handles it.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        run_scheduler(output_path, share_base_url)
+    else:
+        generate(output_path, share_base_url)
 
 
 if __name__ == "__main__":
