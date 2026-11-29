@@ -82,7 +82,7 @@ that the first run ended with the *Completion Summary* and a *Next run* line. Th
 
 | Variable | Purpose |
 |---|---|
-| `IMMICH_SERVER` | Base URL of Immich as the NAS reaches it, e.g. `http://192.168.1.10:2283`. Required. |
+| `IMMICH_SERVER` | Base URL of Immich as the container reaches it. For Immich on the same NAS, `http://host.docker.internal:<published port>` (e.g. `:32770`); the NAS's LAN IP also works. Not the NAS's hostname: containers can't resolve LAN names. Required. |
 | `IMMICH_API_KEY` | The Immich API key. Required. |
 | `TZ` | Time zone for the schedule and logs, e.g. `America/New_York` (default UTC). |
 | `GENERATE_AT` | Time of day to regenerate, 24-hour `HH:MM` (default `03:00`). |
