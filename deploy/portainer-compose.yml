@@ -21,7 +21,7 @@ services:
   # runs as it.
   generator:
     # Rewritten by .github/workflows/release.yml on every push to main; keep it on one line.
-    image: ${HOMEPAGE_IMAGE:-ghcr.io/drewsum/photo_server_homepage_generator:sha-c1a1767}
+    image: ${HOMEPAGE_IMAGE:-ghcr.io/drewsum/photo_server_homepage_generator:sha-3625742}
     user: "0"
     command: ["sh", "-c", "chown homepage /output && exec setpriv --reuid=homepage --regid=homepage --clear-groups python photo_server_homepage_generator.py --schedule"]
     environment:
