@@ -17,8 +17,8 @@ x-logging: &logging
 
 services:
   # Generates index.html into the shared `site` volume on start, then every night at
-  # GENERATE_AT (local time in TZ). Starts as root only to hand /output to the app user (so a
-  # host dataset in SITE_DIR works too), then runs as it.
+  # GENERATE_AT (local time in TZ). Starts as root only to hand /output to the app user, then
+  # runs as it.
   generator:
     # Rewritten by .github/workflows/release.yml on every push to main; keep it on one line.
     image: ${HOMEPAGE_IMAGE:-ghcr.io/drewsum/photo_server_homepage_generator:sha-a290661}
@@ -34,7 +34,7 @@ services:
       OUTPUT_PATH: /output/index.html
       TZ: ${TZ:-UTC}
     volumes:
-      - ${SITE_DIR:-site}:/output
+      - site:/output
     healthcheck:
       # The scheduler touches the heartbeat at least once a minute while it waits.
       test: ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.path.getmtime('/tmp/homepage-heartbeat') > 300)"]
@@ -59,7 +59,9 @@ services:
     ports:
       - "${WEB_PUBLISH_PORT:-8030}:8080"
     volumes:
-      - ${SITE_DIR:-site}:/usr/share/nginx/html:ro
+      # nocopy: don't seed an empty named volume with nginx's own index.html (its welcome
+      # page), which would hide a generator that hasn't written the real page yet.
+      - site:/usr/share/nginx/html:ro,nocopy
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
       interval: 30s
